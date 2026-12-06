@@ -58,6 +58,7 @@ ank --no-sync          # skip the automatic sync
 ank --no-audio         # stay silent on the card back
 ank --stats            # due counts per deck
 ank --recent-fails     # cards you pressed Again on in the past two days
+ank --listen           # listening practice: hear a learned sentence, then read it
 ```
 
 | Key | Action |
@@ -79,6 +80,22 @@ Flipping a card plays its audio, and `r` replays it. One sound plays at a time, 
 What you hear depends on what's on disk. With the deck's recordings downloaded (`ankisync.py --media`), `ank` plays them through `mpv`, `ffplay` or `afplay` — whichever it finds first — and `s` plays the example sentence. The word is what plays on the flip and the sentence waits for `s`, whichever of the two the card template lists first: a recording in a field named for the sentence (`Sentence Audio`, `SentAudio`) is the sentence. Without them it falls back to macOS `say` with a Japanese voice, reading the note's *reading* field: a card's kana is the only thing safe to synthesise, since handing kanji to a speech engine makes it guess the very reading the card is testing (開く is あく on one card and ひらく on another).
 
 Nothing plays over SSH, where the sound would come out of the wrong machine, and `--no-audio` turns it off entirely. Images still aren't rendered: an `[image: file]` or `[audio: file]` marker appears only when the file is in `collection.media` and the terminal could use it — an image protocol outside tmux, a player outside SSH. Otherwise media leaves no trace.
+
+### Listening
+
+A sentence deck teaches you to read its sentences; `ank --listen` uses the same recordings to train the ear. It plays the sentence of a card you have already learned and shows nothing. When you have made of it what you can, `space` shows the card, and you say how it went.
+
+| Key | Action |
+| --- | --- |
+| `space` / `enter` | show the card; on the card, count the sentence as understood |
+| `1` `2` `3` | missed / partly / got it |
+| `r` | replay the sentence |
+| `w` | play the word, once the card is shown |
+| `q` | quit |
+
+Only cards past their learning steps and not suspended are used, so every sentence is built on a word you know. A sentence you missed or half caught comes back first the next day, one for every two new ones; `--deck` narrows the pool and the count works as it does for reviews (`ank --listen 20`).
+
+None of this is a review. The collection is only read: nothing is graded, rescheduled or synced, and the tally lives in `listen.json` beside the collection. A card needs its sentence recording on disk (`ankisync.py --media`) and a field whose name mentions the sentence (`Sentence Audio`, `SentAudio`); failing that, the second recording on the back is taken to be the sentence, which is what `s` plays.
 
 `ank` syncs when it starts and again on exit if you graded anything. Any key skips a slow sync, and grades are always saved locally first, so working offline is fine. On a divergent sync it tells you, and you choose by running `scripts/ankisync.py --download` (AnkiWeb wins) or `--upload` (local wins).
 
