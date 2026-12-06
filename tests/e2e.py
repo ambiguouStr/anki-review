@@ -253,6 +253,44 @@ def download_media(box):
     return media
 
 
+def clip_orders(box, media):
+    """For one card of every note type that records both a word and a sentence:
+    does card_sounds put the word first and the sentence second?"""
+    import review
+    from anki.collection import Collection
+    saved, review.MEDIA_DIR = review.MEDIA_DIR, media
+    col = Collection(os.path.join(box, "collection.anki2"))
+    try:
+        orders, tried = {}, {}
+        for mid, card_id in col.db.all("select n.mid, c.id from cards c join notes n on n.id = c.nid "
+                                       "where n.flds like '%[sound:%' order by c.id"):
+            name = col.models.get(mid)["name"]
+            if name in orders or tried.get(mid, 0) >= 20:  # a note type's first cards can be odd ones
+                continue
+            tried[mid] = tried.get(mid, 0) + 1
+            card = col.get_card(card_id)
+            sentences = review.sentence_files(col.get_note(card.nid))
+            clips = [os.path.basename(s.path) for s in review.card_sounds(col, card) if s.path]
+            if sentences and len(clips) > 1:
+                orders[name] = clips[0] not in sentences and clips[1] in sentences
+        return orders
+    finally:
+        col.close()
+        review.MEDIA_DIR = saved
+
+
+def first_sentence_files(box):
+    """Sentence recordings of the card a session on this copy starts with."""
+    from anki.collection import Collection
+    from review import sentence_files
+    col = Collection(os.path.join(box, "collection.anki2"))
+    try:
+        card, _ = next_queued(col, False)
+        return sentence_files(col.get_note(card.card.note_id)) if card else []
+    finally:
+        col.close()
+
+
 def test_audio(box):
     fresh(box)
     check("no say, no speech", japanese_voice({"PATH": "/nonexistent"}) == ())
@@ -290,6 +328,15 @@ def test_audio(box):
                             "--no-sync", box=box, env=env)
     check("r and s replay", len(played(log)) == 3, played(log))
     check("replaying never grades", revlog(box) == base, len(revlog(box)) - len(base))
+
+    # templates list their clips in either order; the keys must not depend on it
+    orders = clip_orders(box, media)
+    check("word first, sentence second, whatever the template's order", all(orders.values()), orders)
+    files = [os.path.basename(line.split(" ", 3)[-1]) for line in played(log)]
+    sentences = first_sentence_files(box)
+    check("the flip and r play the word, s the sentence",
+          not sentences or len(files) != 3
+          or (files[0] == files[1] and files[0] not in sentences and files[2] in sentences), files)
 
     if os.path.exists(log):
         os.remove(log)

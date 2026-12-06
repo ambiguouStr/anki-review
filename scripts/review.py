@@ -25,6 +25,7 @@ import argparse
 import functools
 import json as jsonlib
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -373,19 +374,33 @@ def card_back(col, card, emphasis: bool = False) -> str:
                        emphasis=emphasis)
 
 
+def sentence_files(note) -> list:
+    """File names of the recordings that hold a whole sentence, going by the
+    name of the field they sit in (Sentence Audio, SentAudio)."""
+    return [file for name, value in zip(note.keys(), note.fields) if "sent" in name.lower()
+            for file in re.findall(r"\[sound:([^\]]+)\]", value)]
+
+
 def card_sounds(col, card) -> list:
-    """What to play once the card is flipped: the deck's own recordings when they
-    have been downloaded, otherwise synthesised speech of the reading field.
+    """What to play once the card is flipped, the word first and its sentence
+    second: the deck's own recordings when they have been downloaded, otherwise
+    synthesised speech of the reading field.
     The rendered answer only carries [anki:play:…] placeholders, so the file
     names have to come from Anki's AV tags."""
+    note = col.get_note(card.nid)
     downloaded = []
     for tag in card.answer_av_tags():
         name = getattr(tag, "filename", "")  # a TTSTag carries no file
         if name and os.path.exists(os.path.join(MEDIA_DIR, name)):
             downloaded.append(Sound(path=os.path.join(MEDIA_DIR, name)))
     if downloaded:
-        return downloaded
-    note = col.get_note(card.nid)
+        # Templates list their clips in either order: word then sentence on one
+        # deck, sentence then word on another. A clip from a field named for the
+        # sentence goes second, so the flip, r and s mean the same everywhere.
+        whole = sentence_files(note)
+        sentences = [s for s in downloaded if os.path.basename(s.path) in whole]
+        others = [s for s in downloaded if os.path.basename(s.path) not in whole]
+        return others[:1] + sentences + others[1:]
     for name, value in zip(note.keys(), note.fields):
         if any(hint in name.lower() for hint in READING_FIELDS):
             text = reading(value)
