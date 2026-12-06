@@ -253,6 +253,44 @@ def download_media(box):
     return media
 
 
+def clip_orders(box, media):
+    """For one card of every note type that records both a word and a sentence:
+    does card_sounds put the word first and the sentence second?"""
+    import review
+    from anki.collection import Collection
+    saved, review.MEDIA_DIR = review.MEDIA_DIR, media
+    col = Collection(os.path.join(box, "collection.anki2"))
+    try:
+        orders, tried = {}, {}
+        for mid, card_id in col.db.all("select n.mid, c.id from cards c join notes n on n.id = c.nid "
+                                       "where n.flds like '%[sound:%' order by c.id"):
+            name = col.models.get(mid)["name"]
+            if name in orders or tried.get(mid, 0) >= 20:  # a note type's first cards can be odd ones
+                continue
+            tried[mid] = tried.get(mid, 0) + 1
+            card = col.get_card(card_id)
+            sentences = review.sentence_files(col.get_note(card.nid))
+            clips = [os.path.basename(s.path) for s in review.card_sounds(col, card) if s.path]
+            if sentences and len(clips) > 1:
+                orders[name] = clips[0] not in sentences and clips[1] in sentences
+        return orders
+    finally:
+        col.close()
+        review.MEDIA_DIR = saved
+
+
+def first_sentence_files(box):
+    """Sentence recordings of the card a session on this copy starts with."""
+    from anki.collection import Collection
+    from review import sentence_files
+    col = Collection(os.path.join(box, "collection.anki2"))
+    try:
+        card, _ = next_queued(col, False)
+        return sentence_files(col.get_note(card.card.note_id)) if card else []
+    finally:
+        col.close()
+
+
 def test_audio(box):
     fresh(box)
     check("no say, no speech", japanese_voice({"PATH": "/nonexistent"}) == ())
@@ -291,6 +329,15 @@ def test_audio(box):
     check("r and s replay", len(played(log)) == 3, played(log))
     check("replaying never grades", revlog(box) == base, len(revlog(box)) - len(base))
 
+    # templates list their clips in either order; the keys must not depend on it
+    orders = clip_orders(box, media)
+    check("word first, sentence second, whatever the template's order", all(orders.values()), orders)
+    files = [os.path.basename(line.split(" ", 3)[-1]) for line in played(log)]
+    sentences = first_sentence_files(box)
+    check("the flip and r play the word, s the sentence",
+          not sentences or len(files) != 3
+          or (files[0] == files[1] and files[0] not in sentences and files[2] in sentences), files)
+
     if os.path.exists(log):
         os.remove(log)
     tty_session(flip, "--no-sync", "--no-audio", box=box, env=env)
@@ -303,6 +350,117 @@ def test_audio(box):
 
     shutil.rmtree(media)
     shutil.rmtree(os.path.join(box, "bin"))
+
+
+def scheduling(box):
+    """Everything about a card that reviewing would change."""
+    db = sqlite3.connect(os.path.join(box, "collection.anki2"))
+    try:
+        return db.execute("select id, did, type, queue, due, ivl, factor, reps, lapses, left, data "
+                          "from cards order by id").fetchall()
+    finally:
+        db.close()
+
+
+def sentence_file(box, card_id):
+    """The recording a listening session plays for this card, as review.py picks it."""
+    import review
+    from anki.collection import Collection
+    saved, review.MEDIA_DIR = review.MEDIA_DIR, os.path.join(box, "collection.media")
+    col = Collection(os.path.join(box, "collection.anki2"))
+    try:
+        sound = review.sentence_sound(col, col.get_card(int(card_id)))
+        return sound.path if sound else ""
+    finally:
+        col.close()
+        review.MEDIA_DIR = saved
+
+
+def test_listen(box):
+    base = fresh(box)
+    env, log = fake_players(box)
+    media = download_media(box)
+    before = scheduling(box)
+    listen_log = os.path.join(box, "listen.json")
+
+    def reset():
+        if os.path.exists(log):
+            os.remove(log)
+
+    def read_log():
+        with open(listen_log) as f:
+            return json.load(f)
+
+    # hear first: the recording starts on its own and the card stays out of sight
+    code, out, restored = tty_session([("q", 0.8)], "--listen", box=box, env=env)
+    lines = played(log)
+    check("listening plays the sentence unprompted",
+          code == 0 and len(lines) == 1 and lines[0].startswith("mpv ") and media in lines[0], lines)
+    check("the card is hidden until asked for", "space show" in out and "got it" not in out, out[-300:])
+    check("quitting before the card records nothing", not os.path.exists(listen_log))
+    check("listening restores the terminal", restored and out.count("\x1b[?1049l") == 1)
+
+    reset()
+    code, out, _ = tty_session([(" ", 0.6), ("1", 0.6), ("q", 0.6)], "--listen", box=box, env=env)
+    doc = read_log() if os.path.exists(listen_log) else {"cards": {}, "days": {}}
+    first = next(iter(doc["cards"]), "")
+    check("a rating is kept beside the collection",
+          code == 0 and len(doc["cards"]) == 1 and doc["cards"][first]["score"] == "missed", doc)
+    check("each day's tally is kept", [sum(d.values()) for d in doc["days"].values()] == [1], doc["days"])
+    check("listening never grades or reschedules", revlog(box) == base and scheduling(box) == before)
+    check("listening summary on exit", "1 heard: 0 got, 0 partly, 1 missed." in out, out[-200:])
+
+    reset()
+    tty_session([("r", 0.6), (" ", 0.6), ("r", 0.6), ("q", 0.6)], "--listen", box=box, env=env)
+    lines = played(log)
+    check("r replays the sentence before and after the card",
+          len(lines) == 3 and len(set(lines)) == 1, lines)
+    check("replaying rates nothing", len(read_log()["cards"]) == 1)
+
+    # a sentence that was missed comes back first, but not until the next day
+    reset()
+    tty_session([("q", 0.8)], "--listen", box=box, env=env)
+    missed = sentence_file(box, first)
+    check("a sentence missed today is not repeated today",
+          missed and played(log) and not played(log)[0].endswith(missed), played(log))
+    doc["cards"][first]["last"] -= 2 * 86400
+    with open(listen_log, "w") as f:
+        json.dump(doc, f)
+    reset()
+    tty_session([("q", 0.8)], "--listen", box=box, env=env)
+    check("a sentence missed earlier comes back first",
+          missed and played(log) and played(log)[0].endswith(missed), played(log))
+
+    # space on the card means it was understood; a batch stops at its count
+    code, out, _ = tty_session([(" ", 0.5), (" ", 0.5), (" ", 0.5), ("2", 0.5), ("q", 0.5)],
+                               "--listen", "2", box=box, env=env)
+    doc = read_log()
+    check("space on the card counts as understood, 2 as partly",
+          sorted(c["score"] for c in doc["cards"].values()) == ["got", "partly"], doc["cards"])
+    check("listening batch stops at count", "2 heard." in out and "2 heard: 1 got, 1 partly, 0 missed." in out,
+          out[-300:])
+    check("a sentence heard twice is counted twice", doc["cards"][first]["n"] == 2, doc["cards"][first])
+
+    with open(listen_log, "w") as f:
+        f.write("{not json")
+    code, out, _ = tty_session([(" ", 0.5), ("3", 0.5), ("q", 0.5)], "--listen", box=box, env=env)
+    check("a damaged log is set aside, not trusted",
+          code == 0 and os.path.exists(listen_log + ".bad") and len(read_log()["cards"]) == 1, out[-200:])
+
+    code, out, _ = tty_session([("q", 0.5)], "--listen", "--deck", "no such deck", box=box, env=env)
+    check("listening refuses an unknown deck", code == 1 and "no deck named" in out, out[-200:])
+    code, out, _ = tty_session([("q", 0.5)], "--listen", "--no-audio", box=box, env=env)
+    check("listening without sound is refused", code == 1 and "--listen needs" in out, out[-200:])
+    r = run("--listen", box=box, stdin="q")
+    check("listening needs a terminal", r.returncode == 1 and "--listen needs" in r.stderr
+          and "Traceback" not in r.stderr, r.stderr[-200:])
+    check("listening left scheduling alone throughout", revlog(box) == base and scheduling(box) == before)
+
+    shutil.rmtree(media)
+    shutil.rmtree(os.path.join(box, "bin"))
+    for leftover in (listen_log, listen_log + ".bad"):
+        if os.path.exists(leftover):
+            os.remove(leftover)
 
 
 def test_media_on_screen(box):
@@ -474,6 +632,7 @@ def main():
         test_terminal_checks()
         test_media_on_screen(box)
         test_audio(box)
+        test_listen(box)
         test_review(box)
         test_sync(box)
         test_cli_edges(box, empty)

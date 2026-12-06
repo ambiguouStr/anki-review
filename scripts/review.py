@@ -11,6 +11,7 @@ Usage:
   ank --no-audio        # stay silent on the card back
   ank --stats [--json]  # due counts per deck
   ank --recent-fails [--json]  # cards you recently pressed Again on
+  ank --listen [N]      # listening practice: hear a learned sentence, then read it
 
 Keys:
   space/enter  flip, then grade Good
@@ -20,11 +21,19 @@ Keys:
   u            undo the previous grade or suspension (any time)
   j/k          scroll, when the card is taller than the window
   q            quit
+
+Keys with --listen (nothing is graded, and the collection is only read):
+  space/enter  show the card; on the card, count the sentence as understood
+  1/2/3        missed / partly / got it
+  r            replay the sentence
+  w            play the word, once the card is shown
 """
 import argparse
 import functools
 import json as jsonlib
 import os
+import random
+import re
 import select
 import shutil
 import subprocess
@@ -47,6 +56,7 @@ DATA_DIR = os.environ.get("ANKI_CLI_DIR") or os.path.expanduser("~/.local/share/
 COL_PATH = os.path.join(DATA_DIR, "collection.anki2")
 AUTH_PATH = os.path.join(DATA_DIR, ".ankiauth.json")
 MEDIA_DIR = os.path.join(DATA_DIR, "collection.media")
+LISTEN_LOG = os.path.join(DATA_DIR, "listen.json")
 SYNC_SCRIPT = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ankisync.py")
 
 RATINGS = {
@@ -57,6 +67,9 @@ RATINGS = {
 }
 FLIP_KEYS = (" ", "\n", "\r")
 SUSPEND_KEY = "5"
+LISTEN_SCORES = {"1": "missed", "2": "partly", "3": "got"}
+# a sentence that wasn't caught comes back the next day, not the next minute
+RELISTEN_AFTER = 20 * 3600
 BIDI_MARKS = dict.fromkeys(range(0x2066, 0x206A))  # Anki's i18n wraps numbers in these
 
 ENTER_ALT_SCREEN = "\x1b[?1049h\x1b[?25l"
@@ -373,19 +386,33 @@ def card_back(col, card, emphasis: bool = False) -> str:
                        emphasis=emphasis)
 
 
+def sentence_files(note) -> list:
+    """File names of the recordings that hold a whole sentence, going by the
+    name of the field they sit in (Sentence Audio, SentAudio)."""
+    return [file for name, value in zip(note.keys(), note.fields) if "sent" in name.lower()
+            for file in re.findall(r"\[sound:([^\]]+)\]", value)]
+
+
 def card_sounds(col, card) -> list:
-    """What to play once the card is flipped: the deck's own recordings when they
-    have been downloaded, otherwise synthesised speech of the reading field.
+    """What to play once the card is flipped, the word first and its sentence
+    second: the deck's own recordings when they have been downloaded, otherwise
+    synthesised speech of the reading field.
     The rendered answer only carries [anki:play:…] placeholders, so the file
     names have to come from Anki's AV tags."""
+    note = col.get_note(card.nid)
     downloaded = []
     for tag in card.answer_av_tags():
         name = getattr(tag, "filename", "")  # a TTSTag carries no file
         if name and os.path.exists(os.path.join(MEDIA_DIR, name)):
             downloaded.append(Sound(path=os.path.join(MEDIA_DIR, name)))
     if downloaded:
-        return downloaded
-    note = col.get_note(card.nid)
+        # Templates list their clips in either order: word then sentence on one
+        # deck, sentence then word on another. A clip from a field named for the
+        # sentence goes second, so the flip, r and s mean the same everywhere.
+        whole = sentence_files(note)
+        sentences = [s for s in downloaded if os.path.basename(s.path) in whole]
+        others = [s for s in downloaded if os.path.basename(s.path) not in whole]
+        return others[:1] + sentences + others[1:]
     for name, value in zip(note.keys(), note.fields):
         if any(hint in name.lower() for hint in READING_FIELDS):
             text = reading(value)
@@ -514,7 +541,159 @@ def session(args):
             print(f"{problem}; grades are saved locally.")
 
 
-def open_collection(deck):
+def sentence_sound(col, card):
+    """The recording of the card's whole sentence, or None: the one in a field
+    named for the sentence, whether or not the template plays it, and failing
+    that the second recording on the back, which is what `s` plays."""
+    for file in sentence_files(col.get_note(card.nid)):
+        path = os.path.join(MEDIA_DIR, file)
+        if os.path.exists(path):
+            return Sound(path=path)
+    recordings = [sound for sound in card_sounds(col, card) if sound.path]
+    return recordings[1] if len(recordings) > 1 else None
+
+
+def load_listen_log() -> dict:
+    """What has been listened to and how it went. It lives beside the
+    collection and is never synced: listening is practice, not a review, and
+    must not look like one to the scheduler."""
+    try:
+        with open(LISTEN_LOG, encoding="utf-8") as f:
+            doc = jsonlib.load(f)
+    except OSError:
+        doc = {}
+    except ValueError:
+        os.replace(LISTEN_LOG, LISTEN_LOG + ".bad")  # keep the evidence, start over
+        doc = {}
+    if not isinstance(doc, dict):
+        doc = {}
+    doc.setdefault("version", 1)
+    doc.setdefault("cards", {})
+    doc.setdefault("days", {})
+    return doc
+
+
+def note_listened(doc: dict, card_id: int, score: str) -> None:
+    """Record one sentence heard, and write the log straight away so a session
+    cut short loses nothing."""
+    now = time.time()
+    entry = doc["cards"].setdefault(str(card_id), {"n": 0})
+    entry.update(n=entry.get("n", 0) + 1, last=int(now), score=score)
+    day = doc["days"].setdefault(time.strftime("%Y-%m-%d", time.localtime(now)), {})
+    day[score] = day.get(score, 0) + 1
+    tmp = LISTEN_LOG + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        jsonlib.dump(doc, f, ensure_ascii=False)
+    os.replace(tmp, LISTEN_LOG)
+
+
+def listen_order(card_ids: list, heard: dict, now: float) -> list:
+    """Sentences that weren't caught last time come back first, one for every
+    two new ones so a session is never all repeats; after those, everything
+    else, longest unheard first."""
+    again, fresh, rest = [], [], []
+    for card_id in card_ids:
+        entry = heard.get(str(card_id))
+        if entry is None:
+            fresh.append(card_id)
+        elif entry.get("score") != "got" and now - entry.get("last", 0) >= RELISTEN_AFTER:
+            again.append(card_id)
+        else:
+            rest.append(card_id)
+    random.shuffle(fresh)
+
+    def last(card_id):
+        return heard[str(card_id)].get("last", 0)
+
+    again.sort(key=last, reverse=True)  # popped from the end, so oldest first
+    order = []
+    while again or fresh:
+        if again:
+            order.append(again.pop())
+        order += fresh[:2]
+        del fresh[:2]
+    return order + sorted(rest, key=last)
+
+
+def listen(col, keys: Keys, player: Player, batch, card_ids: list, log: dict):
+    """Play a sentence with nothing to read, then show its card. Returns
+    (count per score, message for after exit). Nothing here grades a card."""
+    tally = dict.fromkeys(LISTEN_SCORES.values(), 0)
+    color = sys.stdout.isatty()
+    target = batch
+    heard = 0
+    for card_id in card_ids:
+        if target is not None and heard >= target:
+            key = show(keys, f"{heard} heard.", "enter another batch  q quit", (*FLIP_KEYS, "q"))
+            if key == "q":
+                return tally, ""
+            target += batch
+        card = col.get_card(card_id)
+        sentence = sentence_sound(col, card)
+        if not sentence:
+            continue  # this card's sentence isn't on disk, so there is nothing to hear
+        progress = f"{heard + 1}/{target}" if target else str(heard + 1)
+        header = f"listening {progress} · {col.decks.name(card.did)}"
+        handlers = {"r": lambda: player.play(sentence)}
+        player.play(sentence)
+        key = show(keys, f"{header}\n\n♪", "space show  r replay  q quit", (*FLIP_KEYS, "q"), handlers)
+        if key == "q":
+            return tally, ""
+
+        footer = "1 missed  2 partly  3 got it  r replay"
+        word = next((s for s in card_sounds(col, card) if s.path != sentence.path), None)
+        if word:
+            handlers["w"] = lambda: player.play(word)
+            footer += "  w word"
+        key = show(keys, f"{header}\n\n{card_back(col, card, emphasis=color)}", f"{footer}  q quit",
+                   (*LISTEN_SCORES, *FLIP_KEYS, "q"), handlers)
+        if key == "q":
+            return tally, ""
+        score = LISTEN_SCORES.get(key, "got")  # space/enter: it was understood
+        note_listened(log, card_id, score)
+        tally[score] += 1
+        heard += 1
+    if heard:
+        return tally, "Nothing left to listen to."
+    return tally, ("No learned card here has its sentence recording on disk; "
+                   "ankisync.py --media downloads them.")
+
+
+def listen_session(args):
+    """Listening practice on sentences from cards already learned: hear one
+    first, read it after. The collection is only read, so nothing is synced."""
+    player = Player(enabled=not args.no_audio)
+    if not player.command:
+        die("--listen needs a terminal, sound left on, and mpv, ffplay or afplay to play the recordings")
+    col = open_collection(args.deck, select=False)
+    try:
+        learned = "type in (2, 3) and queue != -1"  # past the learning steps, and not suspended
+        if args.deck:
+            decks = col.decks.deck_and_child_ids(col.decks.id_for_name(args.deck))
+            learned += f" and did in ({', '.join(map(str, decks))})"
+        log = load_listen_log()
+        order = listen_order(col.db.list(f"select id from cards where {learned}"),
+                             log["cards"], time.time())
+        with Keys() as keys:
+            sys.stdout.write(ENTER_ALT_SCREEN)
+            try:
+                tally, message = listen(col, keys, player, args.count or None, order, log)
+            finally:
+                player.stop()
+                sys.stdout.write(LEAVE_ALT_SCREEN)
+                sys.stdout.flush()
+    finally:
+        col.close()
+    print(f"{sum(tally.values())} heard: {tally['got']} got, {tally['partly']} partly, "
+          f"{tally['missed']} missed.")
+    if message:
+        print(message)
+
+
+def open_collection(deck, select: bool = True):
+    """Open the collection; a named deck must exist. Selecting it is a write
+    (the current deck is part of the collection), so read-only callers pass
+    select=False."""
     try:
         col = Collection(COL_PATH)
     except DBError:
@@ -525,7 +704,8 @@ def open_collection(deck):
             names = ", ".join(d.name for d in col.decks.all_names_and_ids())
             col.close()
             die(f"no deck named {deck!r}; decks: {names}")
-        col.decks.select(DeckId(did))
+        if select:
+            col.decks.select(DeckId(did))
     return col
 
 
@@ -572,6 +752,8 @@ def main():
     ap.add_argument("--no-audio", action="store_true", help="stay silent on the card back")
     ap.add_argument("--stats", action="store_true", help="due counts per deck")
     ap.add_argument("--recent-fails", action="store_true", help="cards recently graded Again")
+    ap.add_argument("--listen", action="store_true",
+                    help="hear sentences from cards you have learned, then read them; grades nothing")
     ap.add_argument("--json", action="store_true", help="machine-readable --stats/--recent-fails")
     args = ap.parse_args()
     JSON_MODE = args.json
@@ -585,6 +767,8 @@ def main():
             (stats if args.stats else recent_fails)(col, args.json)
         finally:
             col.close()
+    elif args.listen:
+        listen_session(args)
     else:
         session(args)
 
