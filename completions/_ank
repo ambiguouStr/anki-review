@@ -1,0 +1,26 @@
+#compdef ank
+# zsh completion for ank. `ank --deck <Tab>` offers the collection's decks.
+# Install: link this file into a directory on $fpath, e.g.
+#   ln -s "$PWD/completions/_ank" "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/completions/_ank"
+
+_ank_decks() {
+  local -a decks
+  # read-only; prints nothing if the collection is busy (a review is open elsewhere)
+  decks=("${(@f)$(_call_program decks ank --list-decks 2>/dev/null)}")
+  decks=(${decks:#})
+  (( $#decks )) || { _message 'no decks (collection missing or in use)'; return 1 }
+  # match any part of the name: `ank --deck kai<Tab>` finds "Kaishi 1.5k"
+  compadd -M 'm:{a-zA-Z}={A-Za-z} l:|=* r:|=*' -a decks
+}
+
+_arguments -s \
+  '(--list-decks)--deck[pin the session to one deck]:deck:_ank_decks' \
+  '--no-sync[skip the automatic AnkiWeb sync]' \
+  '--no-audio[stay silent on the card back]' \
+  '(--recent-fails --listen --list-decks)--stats[due counts per deck]' \
+  '(--stats --listen --list-decks)--recent-fails[cards recently graded Again]' \
+  '(--stats --recent-fails --list-decks)--listen[listening practice; grades nothing]' \
+  '(- *)--list-decks[print every deck name]' \
+  '--json[machine-readable --stats/--recent-fails]' \
+  '(- *)'{-h,--help}'[show help]' \
+  '1::cards per batch (0 = no limit):'

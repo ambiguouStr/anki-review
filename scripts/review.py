@@ -10,6 +10,7 @@ Usage:
   ank --no-sync         # skip the automatic AnkiWeb sync
   ank --no-audio        # stay silent on the card back
   ank --stats [--json]  # due counts per deck
+  ank --list-decks      # every deck's full name, one per line (for shell completion)
   ank --recent-fails [--json]  # cards you recently pressed Again on
   ank --listen [N]      # listening practice: hear a learned sentence, then read it
 
@@ -751,6 +752,8 @@ def main():
     ap.add_argument("--no-sync", action="store_true", help="skip the automatic AnkiWeb sync")
     ap.add_argument("--no-audio", action="store_true", help="stay silent on the card back")
     ap.add_argument("--stats", action="store_true", help="due counts per deck")
+    ap.add_argument("--list-decks", action="store_true",
+                    help="print every deck's full name, one per line; used by shell completion")
     ap.add_argument("--recent-fails", action="store_true", help="cards recently graded Again")
     ap.add_argument("--listen", action="store_true",
                     help="hear sentences from cards you have learned, then read them; grades nothing")
@@ -761,7 +764,14 @@ def main():
     if not os.path.exists(COL_PATH):
         die(f"no collection at {COL_PATH} — run ankisync.py first (or check ANKI_CLI_DIR)")
 
-    if args.stats or args.recent_fails:
+    if args.list_decks:
+        col = open_collection(None)
+        try:
+            for name in sorted(d.name for d in col.decks.all_names_and_ids()):
+                print(name)
+        finally:
+            col.close()
+    elif args.stats or args.recent_fails:
         col = open_collection(args.deck)
         try:
             (stats if args.stats else recent_fails)(col, args.json)

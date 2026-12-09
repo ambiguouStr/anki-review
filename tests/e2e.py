@@ -601,6 +601,14 @@ def test_cli_edges(box, empty):
     r = run("--deck", "no such deck", "--stats", "--json", box=box)
     check("unknown deck refused", r.returncode == 1 and "error" in json.loads(r.stdout), r.stdout + r.stderr)
 
+    r = run("--list-decks", box=box)
+    names = r.stdout.splitlines()
+    decks = json.loads(run("--stats", "--json", box=box).stdout)["decks"]
+    check("--list-decks prints every deck by full name",
+          r.returncode == 0 and set(names) >= {d["deck"] for d in decks}, r.stdout + r.stderr)
+    check("--list-decks names are accepted by --deck",
+          run("--deck", names[-1], "--stats", "--json", box=box).returncode == 0, names[-1:])
+
     r = run("--stats", "--json", box=empty)
     check("missing collection fails fast", r.returncode == 1 and "error" in json.loads(r.stdout), r.stdout + r.stderr)
     check("no stray collection", not os.path.exists(os.path.join(empty, "collection.anki2")))

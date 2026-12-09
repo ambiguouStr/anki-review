@@ -23,6 +23,14 @@ pip install anki
 ln -s "$PWD/scripts/review.py" ~/.local/bin/ank
 ```
 
+For `ank --deck <Tab>` to complete deck names in zsh, put `completions/_ank` on your `$fpath`, e.g. with oh-my-zsh:
+
+```bash
+mkdir -p "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/completions"
+ln -s "$PWD/completions/_ank" "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/completions/_ank"
+exec zsh
+```
+
 To make the skill discoverable by your agent, e.g. for Claude Code:
 
 ```bash
@@ -57,6 +65,7 @@ ank --deck "My Deck"   # pin to one deck
 ank --no-sync          # skip the automatic sync
 ank --no-audio         # stay silent on the card back
 ank --stats            # due counts per deck
+ank --list-decks       # every deck's full name, one per line
 ank --recent-fails     # cards you pressed Again on in the past two days
 ank --listen           # listening practice: hear a learned sentence, then read it
 ```
