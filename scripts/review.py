@@ -10,7 +10,7 @@ Usage:
   ank --no-sync         # skip the automatic AnkiWeb sync
   ank --no-audio        # stay silent on the card back
   ank --stats [--json]  # due counts per deck
-  ank --list-decks      # every deck's full name, one per line (for shell completion)
+  ank --list-decks      # name, new, learning, review per deck, tab-separated (for shell completion)
   ank --recent-fails [--json]  # cards you recently pressed Again on
   ank --listen [N]      # listening practice: hear a learned sentence, then read it
 
@@ -753,7 +753,7 @@ def main():
     ap.add_argument("--no-audio", action="store_true", help="stay silent on the card back")
     ap.add_argument("--stats", action="store_true", help="due counts per deck")
     ap.add_argument("--list-decks", action="store_true",
-                    help="print every deck's full name, one per line; used by shell completion")
+                    help="print each deck's full name and its new, learning and review counts, tab-separated, one deck per line; used by shell completion")
     ap.add_argument("--recent-fails", action="store_true", help="cards recently graded Again")
     ap.add_argument("--listen", action="store_true",
                     help="hear sentences from cards you have learned, then read them; grades nothing")
@@ -767,8 +767,10 @@ def main():
     if args.list_decks:
         col = open_collection(None)
         try:
+            due = {name: (nw, l, r) for _, name, _, nw, l, r in due_tree(col)}
             for name in sorted(d.name for d in col.decks.all_names_and_ids()):
-                print(name)
+                nw, l, r = due.get(name, (0, 0, 0))
+                print(f"{name}\t{nw}\t{l}\t{r}")
         finally:
             col.close()
     elif args.stats or args.recent_fails:

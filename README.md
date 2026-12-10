@@ -65,7 +65,7 @@ ank --deck "My Deck"   # pin to one deck
 ank --no-sync          # skip the automatic sync
 ank --no-audio         # stay silent on the card back
 ank --stats            # due counts per deck
-ank --list-decks       # every deck's full name, one per line
+ank --list-decks       # every deck's full name and due counts, one per line
 ank --recent-fails     # cards you pressed Again on in the past two days
 ank --listen           # listening practice: hear a learned sentence, then read it
 ```

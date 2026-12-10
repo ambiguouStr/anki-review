@@ -4,13 +4,44 @@
 #   ln -s "$PWD/completions/_ank" "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/completions/_ank"
 
 _ank_decks() {
-  local -a decks
-  # read-only; prints nothing if the collection is busy (a review is open elsewhere)
-  decks=("${(@f)$(_call_program decks ank --list-decks 2>/dev/null)}")
-  decks=(${decks:#})
-  (( $#decks )) || { _message 'no decks (collection missing or in use)'; return 1 }
+  local -a rows decks full short
+  local row name nw lr rv width=0 fullw=0 shortw=0
+  # read-only, no sync: counts are as of the last sync; prints nothing if the
+  # collection is busy (a review is open elsewhere)
+  rows=("${(@f)$(_call_program decks ank --list-decks 2>/dev/null)}")
+  rows=(${rows:#})
+  (( $#rows )) || { _message 'no decks (collection missing or in use)'; return 1 }
+  # each row is "name<TAB>new<TAB>learning<TAB>review"; widths are display
+  # columns, so a kanji counts two
+  for row in $rows; do
+    name=${row%%$'\t'*}
+    (( ${(m)#name} > width )) && width=${(m)#name}
+  done
+  for row in $rows; do
+    IFS=$'\t' read -r name nw lr rv <<< "$row"
+    decks+=("$name")
+    name+=${(l:width - ${(m)#name}:: :)}
+    if (( nw + lr + rv )); then
+      full+=("$name  -- new $nw, learning $lr, review $rv")
+      short+=("$name  $nw/$lr/$rv")
+    else
+      full+=("$name  -- —"); short+=("$name  —")
+    fi
+    (( ${(m)#full[-1]} > fullw )) && fullw=${(m)#full[-1]}
+    (( ${(m)#short[-1]} > shortw )) && shortw=${(m)#short[-1]}
+  done
   # match any part of the name: `ank --deck kai<Tab>` finds "Kaishi 1.5k"
-  compadd -M 'm:{a-zA-Z}={A-Za-z} l:|=* r:|=*' -a decks
+  local -a match=(-M 'm:{a-zA-Z}={A-Za-z} l:|=* r:|=*')
+  # pick the widest layout that fits on one line, so nothing wraps: full words,
+  # then new/learning/review as bare numbers, then names alone in columns
+  if (( fullw < COLUMNS )); then
+    compadd $match -l -d full -a decks
+  elif (( shortw < COLUMNS )); then
+    _message 'due: new/learning/review'
+    compadd $match -l -d short -a decks
+  else
+    compadd $match -a decks
+  fi
 }
 
 _arguments -s \

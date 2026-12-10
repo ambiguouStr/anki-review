@@ -602,10 +602,14 @@ def test_cli_edges(box, empty):
     check("unknown deck refused", r.returncode == 1 and "error" in json.loads(r.stdout), r.stdout + r.stderr)
 
     r = run("--list-decks", box=box)
-    names = r.stdout.splitlines()
+    rows = [line.split("\t") for line in r.stdout.splitlines()]
+    names = [row[0] for row in rows]
     decks = json.loads(run("--stats", "--json", box=box).stdout)["decks"]
     check("--list-decks prints every deck by full name",
           r.returncode == 0 and set(names) >= {d["deck"] for d in decks}, r.stdout + r.stderr)
+    want = {d["deck"]: [str(d["new"]), str(d["learning"]), str(d["review"])] for d in decks}
+    check("--list-decks shows each deck's due counts",
+          all(row[1:] == want.get(row[0], ["0", "0", "0"]) for row in rows), r.stdout)
     check("--list-decks names are accepted by --deck",
           run("--deck", names[-1], "--stats", "--json", box=box).returncode == 0, names[-1:])
 
