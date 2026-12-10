@@ -15,6 +15,7 @@ import pty
 import re
 import select
 import shutil
+import signal
 import sqlite3
 import stat
 import struct
@@ -38,6 +39,7 @@ HIGH = '<span style="display:inline-block;"><span style="display:inline;">{}</sp
 DROP = "border-right-style:solid;"
 
 passed, failed = [], []
+CLEAR_SEQ = "\x1b[2J\x1b[H"
 
 
 def check(name, cond, detail=""):
@@ -61,7 +63,8 @@ def run(*args, box=None, stdin=None, scripts=SCRIPTS, script="review.py"):
 
 
 def tty_session(steps, *args, box, scripts=SCRIPTS, rows=40, cols=80, env=None):
-    """Run review.py on a real pty. Steps are (keys, seconds to wait before them)."""
+    """Run review.py on a real pty. Steps are (keys, seconds to wait before them);
+    keys may instead be (rows, cols), which resizes the window."""
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     before = termios.tcgetattr(slave)
@@ -83,7 +86,13 @@ def tty_session(steps, *args, box, scripts=SCRIPTS, rows=40, cols=80, env=None):
     pump(1.0)
     for keys, wait in steps:
         pump(wait)
-        os.write(master, keys.encode())
+        if isinstance(keys, tuple):
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *keys, 0, 0))
+            # the child has no controlling tty here, so the kernel won't send this
+            proc.send_signal(signal.SIGWINCH)
+            out += b"<RESIZED>"
+        else:
+            os.write(master, keys.encode())
     deadline = time.time() + 15
     while proc.poll() is None and time.time() < deadline:
         pump(0.1)
@@ -596,6 +605,17 @@ def test_sync(box):
     shutil.rmtree(d)
 
 
+def test_resize(box):
+    fresh(box)
+    code, out, restored = tty_session([((40, 30), 0.8), ("q", 0.8)], "--no-sync", "--no-audio", box=box)
+    before, _, after = out.partition("<RESIZED>")
+    plain = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", after.rpartition(CLEAR_SEQ)[2].partition("\x1b[?1049l")[0])
+    widest = max((len(line) + sum(1 for ch in line if ord(ch) > 0x2E7F) for line in plain.split("\r\n")[:-1]), default=0)  # the footer is left to the terminal to wrap
+    check("resize redraws without a key", CLEAR_SEQ in after, after[-300:])
+    check("redraw fits the new width", 0 < widest <= 30, plain[-300:])
+    check("resize then quit exits cleanly", code == 0 and restored, out[-300:])
+
+
 def test_cli_edges(box, empty):
     fresh(box)
     r = run("--deck", "no such deck", "--stats", "--json", box=box)
@@ -647,6 +667,7 @@ def main():
         test_listen(box)
         test_review(box)
         test_sync(box)
+        test_resize(box)
         test_cli_edges(box, empty)
         after = os.stat(REAL_COL)
         check("real collection untouched", (after.st_mtime, after.st_size) == (before.st_mtime, before.st_size))

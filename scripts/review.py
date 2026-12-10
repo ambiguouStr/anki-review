@@ -37,6 +37,7 @@ import random
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import termios
@@ -211,20 +212,40 @@ class Player:
             self.proc = None  # a player that won't start shouldn't end the session
 
 
+RESIZE = "resize"  # what Keys.read returns when the window changes size
+
+
 class Keys:
-    """Single-keypress input; reads stdin character by character when piped."""
+    """Single-keypress input; reads stdin character by character when piped.
+    On a terminal, a window resize also wakes a read, so the screen can redraw."""
 
     def __enter__(self):
         self.fd = sys.stdin.fileno()
         self.is_tty = os.isatty(self.fd)
+        self.wake = None
         if self.is_tty:
             self.saved = termios.tcgetattr(self.fd)
             tty.setcbreak(self.fd)
+            # SIGWINCH only writes a byte to a pipe; read() waits on that pipe
+            # beside stdin, so nothing is interrupted halfway through drawing
+            self.wake, self.waker = os.pipe()
+            os.set_blocking(self.wake, False)
+            os.set_blocking(self.waker, False)
+            self.saved_winch = signal.signal(signal.SIGWINCH, self._resized)
         return self
 
     def __exit__(self, *exc):
         if self.is_tty:
+            signal.signal(signal.SIGWINCH, self.saved_winch)
+            os.close(self.wake)
+            os.close(self.waker)
             termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+
+    def _resized(self, *_):
+        try:
+            os.write(self.waker, b"w")
+        except BlockingIOError:
+            pass  # a wake-up is already pending
 
     def pressed(self, wait: float) -> bool:
         return bool(select.select([self.fd], [], [], wait)[0])
@@ -234,6 +255,14 @@ class Keys:
         try:
             if not self.is_tty:
                 return sys.stdin.read(1).lower() or "q"
+            ready = select.select([self.fd, self.wake], [], [])[0]
+            if self.fd not in ready:  # a key already typed wins over a redraw
+                while True:
+                    try:
+                        os.read(self.wake, 64)
+                    except BlockingIOError:
+                        break
+                return RESIZE
             data = os.read(self.fd, 32)
         except KeyboardInterrupt:
             return "q"
@@ -295,6 +324,8 @@ def show(keys: Keys, text: str, footer: str, allowed: tuple, handlers: dict = No
                          + f"{DIM}{footer}{hint}{RESET}")
         sys.stdout.flush()
         key = keys.read()
+        if key == RESIZE:
+            continue  # redraw at the new size; the loop re-reads it
         if key == "j" and offset < last:
             offset += 1
         elif key == "k" and offset:
